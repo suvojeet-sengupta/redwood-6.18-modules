@@ -58,6 +58,7 @@
 #include "sde_wb.h"
 #include "sde_dbg.h"
 #include "sde_color_processing.h"
+#include "sde_kcal.h"
 #include "hfi_msm_drv.h"
 #include <linux/msm_hdcp.h>
 
@@ -2569,12 +2570,16 @@ static int __init msm_drm_register(void)
 	msm_edp_register();
 	sde_shd_register();
 	msm_lease_drm_register();
+	/* The display works without KCAL, so only report a failure */
+	if (sde_kcal_init())
+		pr_err("failed to create the KCAL interface\n");
 	return 0;
 }
 
 static void __exit msm_drm_unregister(void)
 {
 	DBG("fini");
+	sde_kcal_exit();
 	msm_lease_drm_unregister();
 	sde_wb_unregister();
 	msm_edp_unregister();
@@ -2592,7 +2597,7 @@ static void __exit msm_drm_unregister(void)
 	msm_lsr_exit();
 	platform_driver_unregister(&msm_platform_driver);
 	/* A late backlight write may still have queued DC dimming work */
-	sde_cp_dc_dim_cleanup();
+	sde_cp_pcc_override_cleanup();
 }
 
 module_init(msm_drm_register);

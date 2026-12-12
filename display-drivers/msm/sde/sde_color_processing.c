@@ -30,6 +30,7 @@
 #include "hfi_crtc.h"
 #include "hfi_color_proc.h"
 #include "hfi_defs_display_color.h"
+#include "sde_kcal.h"
 
 #define ALIGNED_OFFSET (U32_MAX & ~(LTM_GUARD_BYTES))
 #define ALIGNED_OFFSET_RGB_HIST (U32_MAX & ~(RGB_HIST_GUARD_BYTES))
@@ -129,9 +130,13 @@ static void _sde_cp_feature_set_state(struct drm_crtc *crtc, struct sde_cp_node 
  * running one ourselves. While anything is drawing, such as the brightness
  * slider, userspace commits every frame and no extra commit is needed.
  */
-#define DC_DIM_COMMIT_DELAY_MS	10
+#define PCC_OVERRIDE_COMMIT_DELAY_MS	10
 #define PCC_COEFF_SIGN_BIT	17		/* PCC coefficients are 18 bit */
 #define PCC_COEFF_BITS_MASK	0x3FFFF
+#define PCC_COEFF_MAX		((1 << PCC_COEFF_SIGN_BIT) - 1)
+#define PCC_COEFF_MIN		(-(1 << PCC_COEFF_SIGN_BIT))
+/* Terms per output channel: c, r, g, b, rg, gb, rb, rgb, rr, gg, bb */
+#define PCC_TERMS		11
 
 /*
  * (i / 32) ^ (1 / 2.2) in Q15. PCC works on gamma encoded pixels, so a
@@ -153,8 +158,18 @@ module_param(dc_dimming_threshold, uint, 0644);
 MODULE_PARM_DESC(dc_dimming_threshold, "Lowest panel backlight level used when dc_dimming is on (at most 2047)");
 
 static atomic_t dc_dim_alpha = ATOMIC_INIT(DC_DIM_ALPHA_ONE);
-static atomic_t dc_dim_pending = ATOMIC_INIT(0);
-static struct drm_crtc *dc_dim_crtc;
+
+/*
+ * PCC override.
+ *
+ * DC dimming and KCAL both change the picture through the DSPP PCC of the
+ * DSI CRTC. Each takes the PCC userspace set, or an identity PCC when it
+ * set none, and transforms its output: KCAL by its colour matrix, then DC
+ * dimming by its ratio. When either changes, the PCC is marked dirty on the
+ * next commit, and one is run if userspace does not commit soon.
+ */
+static atomic_t pcc_override_pending = ATOMIC_INIT(0);
+static struct drm_crtc *pcc_override_crtc;
 
 static u32 dc_dim_ratio_to_alpha(u32 ratio)
 {
@@ -171,16 +186,16 @@ static u32 dc_dim_ratio_to_alpha(u32 ratio)
 }
 
 /* Runs a commit with no changes, so the new PCC gets programmed */
-static void dc_dim_commit_work_fn(struct work_struct *work)
+static void pcc_override_commit_work_fn(struct work_struct *work)
 {
-	struct drm_crtc *crtc = READ_ONCE(dc_dim_crtc);
+	struct drm_crtc *crtc = READ_ONCE(pcc_override_crtc);
 	struct drm_modeset_acquire_ctx ctx;
 	struct drm_atomic_state *state;
 	struct drm_crtc_state *crtc_state;
 	int ret;
 
 	/* A userspace commit already programmed the PCC */
-	if (!crtc || !atomic_read(&dc_dim_pending))
+	if (!crtc || !atomic_read(&pcc_override_pending))
 		return;
 
 	DRM_MODESET_LOCK_ALL_BEGIN(crtc->dev, ctx, 0, ret);
@@ -199,17 +214,22 @@ static void dc_dim_commit_work_fn(struct work_struct *work)
 unlock:
 	DRM_MODESET_LOCK_ALL_END(crtc->dev, ctx, ret);
 	if (ret)
-		pr_debug("dc dimming commit failed: %d\n", ret);
+		pr_debug("pcc override commit failed: %d\n", ret);
 }
-static DECLARE_DELAYED_WORK(dc_dim_commit_work, dc_dim_commit_work_fn);
+static DECLARE_DELAYED_WORK(pcc_override_commit_work,
+			    pcc_override_commit_work_fn);
+
+void sde_cp_pcc_override_changed(void)
+{
+	atomic_set(&pcc_override_pending, 1);
+	mod_delayed_work(system_unbound_wq, &pcc_override_commit_work,
+			 msecs_to_jiffies(PCC_OVERRIDE_COMMIT_DELAY_MS));
+}
 
 static void dc_dim_set_alpha(u32 alpha)
 {
-	if (atomic_xchg(&dc_dim_alpha, alpha) != alpha) {
-		atomic_set(&dc_dim_pending, 1);
-		mod_delayed_work(system_unbound_wq, &dc_dim_commit_work,
-				 msecs_to_jiffies(DC_DIM_COMMIT_DELAY_MS));
-	}
+	if (atomic_xchg(&dc_dim_alpha, alpha) != alpha)
+		sde_cp_pcc_override_changed();
 }
 
 u32 sde_cp_dc_dim_backlight(u32 bl_lvl, u32 bl_max)
@@ -241,43 +261,71 @@ void sde_cp_dc_dim_reset(void)
 	dc_dim_set_alpha(DC_DIM_ALPHA_ONE);
 }
 
-void sde_cp_dc_dim_cleanup(void)
+void sde_cp_pcc_override_cleanup(void)
 {
 	/* The commit work returns early once it sees no CRTC */
-	WRITE_ONCE(dc_dim_crtc, NULL);
-	cancel_delayed_work_sync(&dc_dim_commit_work);
+	WRITE_ONCE(pcc_override_crtc, NULL);
+	cancel_delayed_work_sync(&pcc_override_commit_work);
 }
 
-static u32 dc_dim_scale(u32 coeff, u32 alpha)
+/* Whether the PCC of the DSI CRTC differs from what userspace set */
+static bool pcc_override_active(void)
 {
-	s64 v = sign_extend32(coeff, PCC_COEFF_SIGN_BIT);
+	s32 m[3][3];
 
-	return (u32)((v * alpha) >> 15) & PCC_COEFF_BITS_MASK;
+	return atomic_read(&dc_dim_alpha) != DC_DIM_ALPHA_ONE ||
+	       sde_kcal_get_matrix(m);
 }
 
-static void dc_dim_scale_channel(struct drm_msm_pcc_coeff *c, u32 alpha)
+/* Replaces each output channel of @pcc by sum over j of m[i][j] * channel j */
+static void pcc_apply_matrix(struct drm_msm_pcc *pcc, const s32 m[3][3])
 {
-	c->c = dc_dim_scale(c->c, alpha);
-	c->r = dc_dim_scale(c->r, alpha);
-	c->g = dc_dim_scale(c->g, alpha);
-	c->b = dc_dim_scale(c->b, alpha);
-	c->rg = dc_dim_scale(c->rg, alpha);
-	c->gb = dc_dim_scale(c->gb, alpha);
-	c->rb = dc_dim_scale(c->rb, alpha);
-	c->rgb = dc_dim_scale(c->rgb, alpha);
+	u32 *term[3][PCC_TERMS] = {
+		{ &pcc->r.c, &pcc->r.r, &pcc->r.g, &pcc->r.b, &pcc->r.rg,
+		  &pcc->r.gb, &pcc->r.rb, &pcc->r.rgb,
+		  &pcc->r_rr, &pcc->r_gg, &pcc->r_bb },
+		{ &pcc->g.c, &pcc->g.r, &pcc->g.g, &pcc->g.b, &pcc->g.rg,
+		  &pcc->g.gb, &pcc->g.rb, &pcc->g.rgb,
+		  &pcc->g_rr, &pcc->g_gg, &pcc->g_bb },
+		{ &pcc->b.c, &pcc->b.r, &pcc->b.g, &pcc->b.b, &pcc->b.rg,
+		  &pcc->b.gb, &pcc->b.rb, &pcc->b.rgb,
+		  &pcc->b_rr, &pcc->b_gg, &pcc->b_bb },
+	};
+	s32 in[3][PCC_TERMS];
+	int i, j, t;
+
+	for (i = 0; i < 3; i++)
+		for (t = 0; t < PCC_TERMS; t++)
+			in[i][t] = sign_extend32(*term[i][t],
+						 PCC_COEFF_SIGN_BIT);
+
+	for (i = 0; i < 3; i++) {
+		for (t = 0; t < PCC_TERMS; t++) {
+			s64 v = 0;
+
+			for (j = 0; j < 3; j++)
+				v += (s64)m[i][j] * in[j][t];
+			v = (v + (1 << 14)) >> 15;
+			*term[i][t] = (u32)clamp_t(s64, v, PCC_COEFF_MIN,
+						   PCC_COEFF_MAX) &
+				      PCC_COEFF_BITS_MASK;
+		}
+	}
 }
 
 /*
- * Returns the userspace PCC scaled by the DC dimming ratio in @out, or an
- * identity PCC scaled by it when userspace has none. Returns false when
- * DC dimming is not dimming anything.
+ * Returns in @out the userspace PCC, or an identity PCC when userspace has
+ * none, with the KCAL matrix and then the DC dimming ratio applied to its
+ * output. Returns false when neither changes anything.
  */
-static bool dc_dim_build_pcc(const struct sde_hw_cp_cfg *hw_cfg,
-			     struct drm_msm_pcc *out)
+static bool pcc_override_build(const struct sde_hw_cp_cfg *hw_cfg,
+			       struct drm_msm_pcc *out)
 {
 	u32 alpha = atomic_read(&dc_dim_alpha);
+	s32 m[3][3];
+	int i, j;
 
-	if (alpha == DC_DIM_ALPHA_ONE)
+	if (!sde_kcal_get_matrix(m) && alpha == DC_DIM_ALPHA_ONE)
 		return false;
 
 	if (hw_cfg->payload && hw_cfg->len == sizeof(*out)) {
@@ -289,40 +337,36 @@ static bool dc_dim_build_pcc(const struct sde_hw_cp_cfg *hw_cfg,
 		out->b.b = DC_DIM_ALPHA_ONE;
 	}
 
-	dc_dim_scale_channel(&out->r, alpha);
-	dc_dim_scale_channel(&out->g, alpha);
-	dc_dim_scale_channel(&out->b, alpha);
-	out->r_rr = dc_dim_scale(out->r_rr, alpha);
-	out->r_gg = dc_dim_scale(out->r_gg, alpha);
-	out->r_bb = dc_dim_scale(out->r_bb, alpha);
-	out->g_rr = dc_dim_scale(out->g_rr, alpha);
-	out->g_gg = dc_dim_scale(out->g_gg, alpha);
-	out->g_bb = dc_dim_scale(out->g_bb, alpha);
-	out->b_rr = dc_dim_scale(out->b_rr, alpha);
-	out->b_gg = dc_dim_scale(out->b_gg, alpha);
-	out->b_bb = dc_dim_scale(out->b_bb, alpha);
+	/* DC dimming scales whatever KCAL made of the picture */
+	if (alpha != DC_DIM_ALPHA_ONE)
+		for (i = 0; i < 3; i++)
+			for (j = 0; j < 3; j++)
+				m[i][j] = (s32)(((s64)m[i][j] * alpha +
+						 (1 << 14)) >> 15);
+
+	pcc_apply_matrix(out, m);
 	return true;
 }
 
-/* Remembers the DSI CRTC and marks its PCC dirty when the ratio changed */
-static void dc_dim_mark_pcc_dirty(struct drm_crtc *crtc,
-				  struct sde_crtc *sde_crtc)
+/* Remembers the DSI CRTC and marks its PCC dirty when an override changed */
+static void pcc_override_mark_dirty(struct drm_crtc *crtc,
+				    struct sde_crtc *sde_crtc)
 {
 	struct sde_cp_node *prop_node;
 	struct drm_encoder *enc;
 
-	if (!READ_ONCE(dc_dim_crtc)) {
+	if (!READ_ONCE(pcc_override_crtc)) {
 		drm_for_each_encoder_mask(enc, crtc->dev,
 					  crtc->state->encoder_mask) {
 			if (enc->encoder_type == DRM_MODE_ENCODER_DSI) {
-				WRITE_ONCE(dc_dim_crtc, crtc);
+				WRITE_ONCE(pcc_override_crtc, crtc);
 				break;
 			}
 		}
 	}
 
-	if (crtc != READ_ONCE(dc_dim_crtc) ||
-	    !atomic_xchg(&dc_dim_pending, 0))
+	if (crtc != READ_ONCE(pcc_override_crtc) ||
+	    !atomic_xchg(&pcc_override_pending, 0))
 		return;
 
 	list_for_each_entry(prop_node, &sde_crtc->cp_feature_list,
@@ -548,13 +592,13 @@ static int _set_dspp_pcc_feature(struct sde_hw_dspp *hw_dspp,
 		ret = -EINVAL;
 	else if (!hw_dspp->ops.setup_pcc[hw_dspp->hw.disp_op])
 		ret = IS_DISP_OP_HFI(hw_dspp->hw.disp_op) ? 0 : -EINVAL;
-	else if (hw_crtc && &hw_crtc->base == READ_ONCE(dc_dim_crtc)) {
-		struct drm_msm_pcc dimmed;
+	else if (hw_crtc && &hw_crtc->base == READ_ONCE(pcc_override_crtc)) {
+		struct drm_msm_pcc pcc;
 		struct sde_hw_cp_cfg cfg = *hw_cfg;
 
-		if (dc_dim_build_pcc(hw_cfg, &dimmed)) {
-			cfg.payload = &dimmed;
-			cfg.len = sizeof(dimmed);
+		if (pcc_override_build(hw_cfg, &pcc)) {
+			cfg.payload = &pcc;
+			cfg.len = sizeof(pcc);
 		}
 		hw_dspp->ops.setup_pcc[hw_dspp->hw.disp_op](hw_dspp, &cfg);
 	} else
@@ -2430,8 +2474,8 @@ static void _sde_cp_crtc_commit_feature(struct sde_cp_node *prop_node,
 	}
 
 	if (prop_node->feature == SDE_CP_CRTC_DSPP_PCC &&
-	    &sde_crtc->base == READ_ONCE(dc_dim_crtc) &&
-	    atomic_read(&dc_dim_alpha) != DC_DIM_ALPHA_ONE)
+	    &sde_crtc->base == READ_ONCE(pcc_override_crtc) &&
+	    pcc_override_active())
 		feature_enabled = true;
 
 	if (feature_enabled) {
@@ -3011,7 +3055,7 @@ void sde_cp_crtc_apply_properties(struct drm_crtc *crtc)
 
 	disable_pending_cp = sde_crtc->disable_pending_cp;
 	sde_crtc->disable_pending_cp = false;
-	dc_dim_mark_pcc_dirty(crtc, sde_crtc);
+	pcc_override_mark_dirty(crtc, sde_crtc);
 	if (list_empty(&sde_crtc->cp_dirty_list) &&
 			list_empty(&sde_crtc->ad_dirty) &&
 			list_empty(&sde_crtc->ad_active) &&
@@ -3515,9 +3559,9 @@ void sde_cp_crtc_destroy_properties(struct drm_crtc *crtc)
 		return;
 	}
 
-	/* Stop DC dimming from committing on a CRTC that is going away */
-	if (crtc == READ_ONCE(dc_dim_crtc))
-		sde_cp_dc_dim_cleanup();
+	/* Stop PCC overrides from committing on a CRTC that is going away */
+	if (crtc == READ_ONCE(pcc_override_crtc))
+		sde_cp_pcc_override_cleanup();
 
 	list_for_each_entry_safe(prop_node, n, &sde_crtc->cp_feature_list,
 				 cp_feature_list) {

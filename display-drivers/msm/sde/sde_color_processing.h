@@ -310,10 +310,18 @@ u32 sde_cp_dc_dim_backlight(u32 bl_lvl, u32 bl_max);
 void sde_cp_dc_dim_reset(void);
 
 /**
- * sde_cp_dc_dim_cleanup: Forget the DC dimming CRTC and wait for any
- * pending DC dimming commit, before the CRTC or the module goes away
+ * sde_cp_pcc_override_changed: Get the PCC of the DSI CRTC reprogrammed,
+ * after DC dimming or KCAL changed it, with a commit of our own if
+ * userspace does not commit soon
  */
-void sde_cp_dc_dim_cleanup(void);
+void sde_cp_pcc_override_changed(void);
+
+/**
+ * sde_cp_pcc_override_cleanup: Forget the CRTC whose PCC DC dimming and
+ * KCAL change, and wait for any pending commit, before the CRTC or the
+ * module goes away
+ */
+void sde_cp_pcc_override_cleanup(void);
 
 /**
  * sde_cp_crtc_get_property: Get value of color processing property
