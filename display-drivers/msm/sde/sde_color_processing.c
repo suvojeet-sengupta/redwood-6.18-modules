@@ -271,14 +271,18 @@ void sde_cp_pcc_override_cleanup(void)
 /* Whether the PCC of the DSI CRTC differs from what userspace set */
 static bool pcc_override_active(void)
 {
-	s32 m[3][3];
+	s32 m[3][3], offset[3];
 
 	return atomic_read(&dc_dim_alpha) != DC_DIM_ALPHA_ONE ||
-	       sde_kcal_get_matrix(m);
+	       sde_kcal_get_transform(m, offset);
 }
 
-/* Replaces each output channel of @pcc by sum over j of m[i][j] * channel j */
-static void pcc_apply_matrix(struct drm_msm_pcc *pcc, const s32 m[3][3])
+/*
+ * Replaces each output channel of @pcc by sum over j of m[i][j] * channel j,
+ * plus offset[i] in its constant term
+ */
+static void pcc_apply_transform(struct drm_msm_pcc *pcc, const s32 m[3][3],
+				const s32 offset[3])
 {
 	u32 *term[3][PCC_TERMS] = {
 		{ &pcc->r.c, &pcc->r.r, &pcc->r.g, &pcc->r.b, &pcc->r.rg,
@@ -306,6 +310,8 @@ static void pcc_apply_matrix(struct drm_msm_pcc *pcc, const s32 m[3][3])
 			for (j = 0; j < 3; j++)
 				v += (s64)m[i][j] * in[j][t];
 			v = (v + (1 << 14)) >> 15;
+			if (t == 0)	/* the constant term */
+				v += offset[i];
 			*term[i][t] = (u32)clamp_t(s64, v, PCC_COEFF_MIN,
 						   PCC_COEFF_MAX) &
 				      PCC_COEFF_BITS_MASK;
@@ -315,17 +321,17 @@ static void pcc_apply_matrix(struct drm_msm_pcc *pcc, const s32 m[3][3])
 
 /*
  * Returns in @out the userspace PCC, or an identity PCC when userspace has
- * none, with the KCAL matrix and then the DC dimming ratio applied to its
+ * none, with the KCAL transform and then the DC dimming ratio applied to its
  * output. Returns false when neither changes anything.
  */
 static bool pcc_override_build(const struct sde_hw_cp_cfg *hw_cfg,
 			       struct drm_msm_pcc *out)
 {
 	u32 alpha = atomic_read(&dc_dim_alpha);
-	s32 m[3][3];
+	s32 m[3][3], offset[3];
 	int i, j;
 
-	if (!sde_kcal_get_matrix(m) && alpha == DC_DIM_ALPHA_ONE)
+	if (!sde_kcal_get_transform(m, offset) && alpha == DC_DIM_ALPHA_ONE)
 		return false;
 
 	if (hw_cfg->payload && hw_cfg->len == sizeof(*out)) {
@@ -338,13 +344,17 @@ static bool pcc_override_build(const struct sde_hw_cp_cfg *hw_cfg,
 	}
 
 	/* DC dimming scales whatever KCAL made of the picture */
-	if (alpha != DC_DIM_ALPHA_ONE)
-		for (i = 0; i < 3; i++)
+	if (alpha != DC_DIM_ALPHA_ONE) {
+		for (i = 0; i < 3; i++) {
 			for (j = 0; j < 3; j++)
 				m[i][j] = (s32)(((s64)m[i][j] * alpha +
 						 (1 << 14)) >> 15);
+			offset[i] = (s32)(((s64)offset[i] * alpha +
+					   (1 << 14)) >> 15);
+		}
+	}
 
-	pcc_apply_matrix(out, m);
+	pcc_apply_transform(out, m, offset);
 	return true;
 }
 

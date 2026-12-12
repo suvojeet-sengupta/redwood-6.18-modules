@@ -12,12 +12,14 @@
 #define SDE_KCAL_ONE	(1 << 15)
 
 /**
- * sde_kcal_get_matrix: Copy the current KCAL colour matrix
+ * sde_kcal_get_transform: Copy the current KCAL colour transform
  * @m: receives the 3x3 matrix in Q15; output channel i is
  *     sum over j of m[i][j] * input channel j, for R, G and B
+ * @offset: receives what is then added to each output channel, also in
+ *          Q15: SDE_KCAL_ONE is full white
  * Returns false when KCAL is off or set to leave colours unchanged.
  */
-bool sde_kcal_get_matrix(s32 m[3][3]);
+bool sde_kcal_get_transform(s32 m[3][3], s32 offset[3]);
 
 /**
  * sde_kcal_init: Create /sys/devices/platform/kcal_ctrl.0

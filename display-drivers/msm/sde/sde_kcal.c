@@ -7,9 +7,10 @@
  * colour matrix. The colour processing code applies that matrix on top of
  * the PCC userspace sets (night light, colour modes), so those keep working.
  *
- * Everything here is linear in the PCC's first order coefficients, whose
- * scale is known (1.0 = 1 << 15). Contrast and invert need the PCC's
- * constant term and are not offered.
+ * Colour, saturation, hue and value are linear in the PCC's first order
+ * coefficients (1.0 = 1 << 15). Contrast and invert also add a constant to
+ * each channel, through the PCC's constant term, where full white is the
+ * same 1 << 15.
  */
 
 #include <linux/device.h>
@@ -35,6 +36,9 @@
 #define KCAL_VAL_MIN		128	/* half the value */
 #define KCAL_VAL_NEUTRAL	255
 #define KCAL_VAL_MAX		383
+#define KCAL_CONT_MIN		128	/* flat gray */
+#define KCAL_CONT_NEUTRAL	255
+#define KCAL_CONT_MAX		383	/* twice the contrast */
 
 /* KCAL_RGB_MAX << KCAL_RGB_SHIFT == SDE_KCAL_ONE */
 #define KCAL_RGB_SHIFT		7
@@ -64,6 +68,8 @@ struct kcal_state {
 	u32 sat;
 	u32 hue;
 	u32 val;
+	u32 cont;
+	bool invert;
 };
 
 static struct kcal_state kcal = {
@@ -73,6 +79,8 @@ static struct kcal_state kcal = {
 	.sat = KCAL_SAT_NEUTRAL,
 	.hue = 0,
 	.val = KCAL_VAL_NEUTRAL,
+	.cont = KCAL_CONT_NEUTRAL,
+	.invert = false,
 };
 
 /* Serialises sysfs writers */
@@ -81,6 +89,7 @@ static DEFINE_MUTEX(kcal_lock);
 /* The matrix the commit path reads */
 static DEFINE_SPINLOCK(kcal_matrix_lock);
 static s32 kcal_matrix[3][3];
+static s32 kcal_offset[3];
 static bool kcal_matrix_active;
 
 static struct platform_device *kcal_pdev;
@@ -154,6 +163,9 @@ static void kcal_update_matrix(void)
 	s32 s = DIV_ROUND_CLOSEST((s32)(kcal.sat - KCAL_SAT_MIN) * SDE_KCAL_ONE,
 				  KCAL_SAT_NEUTRAL - KCAL_SAT_MIN);
 	s32 v = DIV_ROUND_CLOSEST(kcal.val * SDE_KCAL_ONE, KCAL_VAL_NEUTRAL);
+	s32 k = DIV_ROUND_CLOSEST((s32)(kcal.cont - KCAL_CONT_MIN) * SDE_KCAL_ONE,
+				  KCAL_CONT_NEUTRAL - KCAL_CONT_MIN);
+	s32 offset[3];
 	bool active = false;
 	int i, j;
 
@@ -165,38 +177,64 @@ static void kcal_update_matrix(void)
 		memcpy(m, sat, sizeof(m));
 	}
 
-	/* Channel gains last, so they set the white point of the result */
+	/* Channel gains, so they set the white point of the result */
 	for (i = 0; i < 3; i++) {
 		s32 gain = max(kcal.rgb[i], kcal.min) << KCAL_RGB_SHIFT;
 
 		gain = q15_mul(gain, v);
-		for (j = 0; j < 3; j++) {
+		for (j = 0; j < 3; j++)
 			m[i][j] = q15_mul(m[i][j], gain);
+	}
+
+	/* Contrast around mid gray: k * x + (1 - k) / 2 */
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 3; j++)
+			m[i][j] = q15_mul(m[i][j], k);
+		offset[i] = (SDE_KCAL_ONE - k) / 2;
+	}
+
+	/* Invert last: 1 - x */
+	if (kcal.invert) {
+		for (i = 0; i < 3; i++) {
+			for (j = 0; j < 3; j++)
+				m[i][j] = -m[i][j];
+			offset[i] = SDE_KCAL_ONE - offset[i];
+		}
+	}
+
+	for (i = 0; i < 3; i++) {
+		if (offset[i])
+			active = true;
+		for (j = 0; j < 3; j++)
 			if (m[i][j] != (i == j ? SDE_KCAL_ONE : 0))
 				active = true;
-		}
 	}
 
 	spin_lock(&kcal_matrix_lock);
 	memcpy(kcal_matrix, m, sizeof(m));
+	memcpy(kcal_offset, offset, sizeof(offset));
 	kcal_matrix_active = kcal.enable && active;
 	spin_unlock(&kcal_matrix_lock);
 
 	sde_cp_pcc_override_changed();
 }
 
-bool sde_kcal_get_matrix(s32 m[3][3])
+bool sde_kcal_get_transform(s32 m[3][3], s32 offset[3])
 {
 	bool active;
 
 	spin_lock(&kcal_matrix_lock);
 	active = kcal_matrix_active;
-	if (active)
+	if (active) {
 		memcpy(m, kcal_matrix, sizeof(kcal_matrix));
+		memcpy(offset, kcal_offset, sizeof(kcal_offset));
+	}
 	spin_unlock(&kcal_matrix_lock);
 
-	if (!active)
+	if (!active) {
 		mat_identity(m);
+		memset(offset, 0, sizeof(kcal_offset));
+	}
 	return active;
 }
 
@@ -266,30 +304,39 @@ KCAL_U32_ATTR(kcal_min, min, KCAL_RGB_MIN, KCAL_RGB_MAX);
 KCAL_U32_ATTR(kcal_sat, sat, KCAL_SAT_MIN, KCAL_SAT_MAX);
 KCAL_U32_ATTR(kcal_hue, hue, 0, KCAL_HUE_MAX);
 KCAL_U32_ATTR(kcal_val, val, KCAL_VAL_MIN, KCAL_VAL_MAX);
+KCAL_U32_ATTR(kcal_cont, cont, KCAL_CONT_MIN, KCAL_CONT_MAX);
 
-static ssize_t kcal_enable_show(struct device *dev,
-				struct device_attribute *attr, char *buf)
+static ssize_t kcal_store_bool(const char *buf, size_t count, bool *field)
 {
-	return sysfs_emit(buf, "%d\n", kcal.enable);
-}
-
-static ssize_t kcal_enable_store(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf, size_t count)
-{
-	bool enable;
-	int ret = kstrtobool(buf, &enable);
+	bool v;
+	int ret = kstrtobool(buf, &v);
 
 	if (ret)
 		return ret;
 
 	mutex_lock(&kcal_lock);
-	kcal.enable = enable;
+	*field = v;
 	kcal_update_matrix();
 	mutex_unlock(&kcal_lock);
 	return count;
 }
-static DEVICE_ATTR_RW(kcal_enable);
+
+#define KCAL_BOOL_ATTR(_name, _field)					\
+static ssize_t _name##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	return sysfs_emit(buf, "%d\n", kcal._field);			\
+}									\
+static ssize_t _name##_store(struct device *dev,			\
+			     struct device_attribute *attr,		\
+			     const char *buf, size_t count)		\
+{									\
+	return kcal_store_bool(buf, count, &kcal._field);		\
+}									\
+static DEVICE_ATTR_RW(_name)
+
+KCAL_BOOL_ATTR(kcal_enable, enable);
+KCAL_BOOL_ATTR(kcal_invert, invert);
 
 static struct attribute *kcal_attrs[] = {
 	&dev_attr_kcal.attr,
@@ -298,6 +345,8 @@ static struct attribute *kcal_attrs[] = {
 	&dev_attr_kcal_sat.attr,
 	&dev_attr_kcal_hue.attr,
 	&dev_attr_kcal_val.attr,
+	&dev_attr_kcal_cont.attr,
+	&dev_attr_kcal_invert.attr,
 	NULL,
 };
 
